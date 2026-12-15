@@ -25,7 +25,7 @@ An end-to-end data engineering project that builds a **medallion lakehouse** (Br
 ```mermaid
 flowchart LR
     subgraph Sources
-        PG[("Ghost<br/>hosted Postgres<br/>raw schema")]
+        PG[("Hosted Postgres<br/>raw schema")]
         S3[("AWS S3<br/>reviews.csv")]
     end
 
@@ -63,9 +63,9 @@ flowchart LR
 
 | Area | Tools |
 |---|---|
-| Source database | [Ghost](https://ghost.build) (hosted, agent-friendly Postgres with database forks) |
+| Source database | Hosted PostgreSQL (originally [Ghost](https://ghost.build); see [Source database](#1-source-hosted-postgres)) |
 | Lakehouse / compute | Databricks Free Edition, Delta Lake, Unity Catalog |
-| Ingestion | Databricks Lakeflow Connect (Postgres connector), Auto-ingest from S3 into a streaming table |
+| Ingestion | Databricks Lakeflow Connect (Postgres connector), auto-ingest from S3 into a streaming table |
 | Transformation | dbt Core + `dbt-databricks` adapter |
 | Orchestration | Apache Airflow 3.x (custom Docker image with dbt installed) |
 | Cloud storage | AWS S3 (external location) |
@@ -96,8 +96,12 @@ The dimensions are fed by **ephemeral models** (`eph_*`) that select from the OB
 
 ## Pipeline walkthrough
 
-### 1. Source: agent-friendly Postgres
-A hosted Ghost database (`walmart_db`) holds the simulated Walmart data. The DDL and CSV loads were driven through an agent using Ghost's MCP server, and ad-hoc exploration was done against a **fork** of the database so the primary was never touched.
+### 1. Source: hosted Postgres
+The source is a Postgres database with a `raw` schema, created from the DDL and CSV files in `walmart_setup/walmart_dataset/`.
+
+The project was originally built on **Ghost** (ghost.build), a hosted Postgres service aimed at AI agents. Ghost has announced it is winding down and no longer accepts new users, so a new setup needs a different Postgres. Any Postgres that **Databricks can reach over the network** will work, for example Neon, Supabase or Amazon RDS. The ingestion pipeline only needs the host, port, database name and credentials, so switching providers means updating the Databricks connection rather than changing any pipeline logic. A Postgres running only on your laptop will not be reachable from Databricks.
+
+While on Ghost, the DDL and CSV loads were driven by an AI agent over MCP, and ad-hoc exploration ran against a **fork** of the database so the primary was never touched. Those two features were Ghost-specific and are not required for the pipeline.
 
 ### 2. Bronze: incremental ingestion
 A Databricks Lakeflow Connect pipeline ingests all six tables into `walmart.bronze` as Delta tables. For every table it is configured with:
@@ -131,33 +135,24 @@ Ephemeral models shape each dimension from the OBT, dbt snapshots maintain SCD2 
 
 ## Repository structure
 
-> Adjust folder names below to match the repo.
-
 ```
 .
-├── airflow_dbt_project/
-│   ├── dags/
-│   │   └── orchestrate.py            # Airflow DAG
-│   ├── walmart_project/              # dbt project
-│   │   ├── dbt_project.yml
-│   │   ├── profiles.yml              # uses env vars, no secrets
-│   │   ├── macros/
-│   │   │   └── custom_schema.sql     # generate_schema_name override
-│   │   ├── models/
-│   │   │   ├── source/sources.yml
-│   │   │   ├── silver_t/             # *_t models + properties.yml tests
-│   │   │   ├── silver_b/obt.sql      # metadata-driven OBT
-│   │   │   └── gold/
-│   │   │       ├── ephemeral/        # eph_* models
-│   │   │       └── fact/fact_orders.sql
-│   │   ├── snapshots/                # dim_*.yml (SCD2)
-│   │   └── tests/                    # singular tests (e.g. OBT null checks)
-│   ├── Dockerfile                    # Airflow image + dbt + Databricks SDK
-│   ├── docker-compose.yaml
-│   ├── requirements.txt
-│   ├── config/  logs/  plugins/      # Airflow bind mounts
-│   └── .env.example
-├── walmart_dataset/                  # DDL + CSVs
+├── src/walmart_de/              # Python package (Airflow / Databricks helper code)
+├── walmart_dbt/                 # dbt project
+│   ├── dbt_project.yml
+│   ├── macros/                  # generate_schema_name override
+│   ├── models/
+│   │   ├── source/              # sources.yml
+│   │   ├── silver_t/            # *_t models + properties.yml tests
+│   │   ├── silver_b/            # obt.sql (metadata-driven)
+│   │   └── gold/
+│   │       ├── ephemeral/       # eph_* models
+│   │       └── fact/            # fact_orders
+│   ├── snapshots/               # dim_*.yml (SCD2)
+│   └── tests/                   # singular tests
+├── walmart_setup/
+│   └── walmart_dataset/         # DDL + CSV source data
+├── .gitignore
 └── README.md
 ```
 
@@ -167,45 +162,43 @@ Ephemeral models shape each dimension from the OBT, dbt snapshots maintain SCD2 
 
 ### Prerequisites
 
-- Python 3.11 or 3.12 (3.13 is not yet supported by dbt at the time of writing, so check the compatibility table)
+- Python 3.11 or 3.12 (check dbt's Python compatibility matrix before using a newer version)
 - Docker Desktop (Windows users also need WSL2)
 - A [Databricks Free Edition](https://www.databricks.com/learn/free-edition) workspace (pick AWS)
 - An AWS account (S3 bucket for `reviews.csv`)
-- A Ghost account and the Ghost CLI
+- A hosted Postgres instance that Databricks can reach (see [Source database](#1-source-hosted-postgres))
 - Git and a GitHub account
 
 ### 1. Clone and set up Python
 
 ```bash
-git clone https://github.com/haszee/walmart-de.git
-cd walmart-de
+git clone https://github.com/haszee/walmart_de.git
+cd walmart_de
 pip install uv
 uv sync
 ```
 
 ### 2. Create the source database
 
-```bash
-ghost login
-ghost create --name walmart_db
-```
+Provision a Postgres database, create a `raw` schema, run the DDL from `walmart_setup/walmart_dataset/`, then load each CSV into its table (adjust file names to match the folder):
 
-Create a `raw` schema, run the DDL from `walmart_dataset/`, then load the CSVs with `COPY`. In the original build this was delegated to an agent via the Ghost MCP server, but a plain `psql`/`psycopg` script works just as well.
+```bash
+psql "$POSTGRES_URL" -c "CREATE SCHEMA IF NOT EXISTS raw;"
+psql "$POSTGRES_URL" -f walmart_setup/walmart_dataset/<ddl-file>.sql
+psql "$POSTGRES_URL" -c "\copy raw.customers FROM 'walmart_setup/walmart_dataset/data/customers.csv' CSV HEADER"
+# repeat for employees, orders, order_items, products, stores
+```
 
 ### 3. Set up Databricks
 
 1. Create a Unity Catalog catalog named `walmart` with schemas `bronze`, `silver_t`, `silver_b` and `gold` (dbt creates the latter three if permitted).
-2. Add a Postgres connection under **Data ingestion**, then create a pipeline that ingests all six tables into `walmart.bronze`. For each table set the cursor column, primary key, and history tracking to off.
+2. Add a Postgres connection under **Data ingestion** using your database's host, port, database name and credentials, then create a pipeline that ingests all six tables into `walmart.bronze`. For each table set the cursor column, primary key, and history tracking to off.
 3. Wrap the pipeline in a **Job** and note its **job ID** (Airflow will trigger it).
 4. Create an S3 external location and a streaming table for `reviews.csv`.
 
 ### 4. Configure credentials
 
-Never commit secrets. Copy the example file and fill it in:
-
-```bash
-cp airflow_dbt_project/.env.example airflow_dbt_project/.env
-```
+Never commit secrets. Copy `.env.example` to `.env` (next to the Airflow `docker-compose.yaml`) and fill it in:
 
 ```dotenv
 AIRFLOW_UID=50000
@@ -218,7 +211,7 @@ DATABRICKS_JOB_ID=<ingestion-job-id>
 `profiles.yml` should read the token from the environment:
 
 ```yaml
-walmart_project:
+walmart_project:          # must match `profile:` in dbt_project.yml
   target: dev
   outputs:
     dev:
@@ -234,7 +227,7 @@ walmart_project:
 ### 5. Run dbt locally (optional sanity check)
 
 ```bash
-cd airflow_dbt_project/walmart_project
+cd walmart_dbt
 dbt debug
 dbt source freshness
 dbt run --select silver_t
@@ -249,8 +242,9 @@ Use `dbt run --full-refresh` after changing incremental model logic.
 
 ### 6. Start Airflow
 
+From the directory containing `docker-compose.yaml`:
+
 ```bash
-cd airflow_dbt_project
 docker compose up -d --build
 ```
 
@@ -323,10 +317,14 @@ Cursor-based ingestion only sees inserts and updates. Handle deletes with soft-d
 **Dev schema naming.**
 The default `dbt_schema` target schema is for development. In production, targets should write directly to `silver_t`, `silver_b` and `gold`.
 
+**Source database provider.**
+The original Ghost database is being shut down by its provider (see [Source database](#1-source-hosted-postgres)). The pipeline itself is provider-agnostic, but the Databricks connection details must be updated for whichever Postgres replaces it.
+
 ---
 
 ## Possible improvements
 
+- Migrate the source database off Ghost and re-validate the Lakeflow ingestion against the new host
 - Add a surrogate-key strategy (`dbt_utils.generate_surrogate_key`) and join the fact to the dimension's validity window
 - Fix the fact grain (see above) and add `relationships` tests between fact and dimensions
 - CI with GitHub Actions: `dbt build` on pull requests against a dev schema
@@ -335,13 +333,9 @@ The default `dbt_schema` target schema is for development. In production, target
 - Add `dbt docs generate` and publish the lineage graph
 - Alerting on DAG failure (email or Slack)
 - Fold the reviews streaming table into a reporting model for sentiment analysis
-- Update with an alternative to Ghost DB since it's no longer available
 
 ---
 
 ## Acknowledgements
 
-- [Ghost](https://ghost.build), [Databricks](https://www.databricks.com), [dbt Labs](https://www.getdbt.com), [Apache Airflow](https://airflow.apache.org)
-
----
-
+- [Databricks](https://www.databricks.com), [dbt Labs](https://www.getdbt.com), [Apache Airflow](https://airflow.apache.org), and [Ghost](https://ghost.build) (original source database)
